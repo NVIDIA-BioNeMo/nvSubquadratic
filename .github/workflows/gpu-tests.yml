@@ -40,8 +40,9 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
-      # Only the hosted controller can acknowledge commands with reactions.
+      # PR-comment reactions need write access to the pull request as well.
+      pull-requests: write
+      # Only this hosted controller receives reaction-write permissions.
       issues: write
       checks: write
     outputs:
