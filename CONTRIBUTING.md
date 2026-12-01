@@ -48,6 +48,76 @@ Thank you for your interest in contributing to nvSubquadratic. Here are guidelin
 
 For questions, feel free to open a discussion in the repository.
 
+## Maintainer-requested GPU checks
+
+Public PR events do not start Colossus GPU jobs. A maintainer allowed by the
+repository's GPU execution policy must review the exact PR revision before
+requesting execution on the self-hosted runner.
+
+1. Update the PR against `main` if required by the branch ruleset, and review its
+   code, Dockerfile, dependency changes, and tests for execution on Colossus.
+
+1. Record the full 40-character PR head SHA that you reviewed. Post a **new
+   top-level PR comment** containing only the following command, replacing the
+   placeholder with that exact SHA:
+
+   ```text
+   /gpu-test FULL_REVIEWED_HEAD_SHA
+   ```
+
+   The commenter must be a human on the execution policy's allowlist and still
+   have repository write access. The hosted controller re-fetches the comment
+   and rejects it if it was edited or deleted while queued. Editing an old
+   comment or posting an inline review comment does not start tests. Post a
+   fresh command instead of rerunning another reviewer's comment event.
+
+   After hosted validation, `github-actions[bot]` reacts to the command with
+   **👍 accepted** or **👎 rejected**. A retry replaces only the bot's opposite
+   acknowledgment; human reactions remain untouched. The symbols acknowledge
+   the request, not the test result. Pass/fail remains in the required
+   `gpu-tests` check. Rejection details are in **Actions → GPU tests**. A policy
+   block before workflow execution cannot receive a reaction, and reaction API
+   failures are logged without changing authorization or test results.
+
+1. As a manual fallback, open **Actions → GPU tests → Run workflow**, select
+   **main**, and enter the PR number and reviewed SHA. Both inputs are required
+   for a PR run; leaving both empty runs the normal main regression.
+
+1. Alternatively, use the CLI with the actual PR number and reviewed SHA:
+
+   ```bash
+   gh workflow run gpu-tests.yml --repo NVIDIA-BioNeMo/nvSubquadratic --ref main \
+     -f pr_number=123 -f expected_sha=FULL_REVIEWED_HEAD_SHA
+   ```
+
+The hosted controller rejects a changed head, closed PR, wrong base branch, or
+unavailable/conflicting merge. It verifies the parents of GitHub's merge commit
+and tests that immutable merge revision. A separate hosted job publishes the
+`gpu-tests` check on the reviewed PR head, using GitHub's GPU job result rather
+than an artifact or success flag supplied by PR code. Changes to the head or
+base during execution fail the check and require a new request. Cancellation,
+skipped GPU execution, or test failure never produce a passing check. A run
+that cannot publish a result remains blocking and needs investigation.
+
+PR GPU jobs receive read-only repository/package permissions, no Codecov token,
+and no registry-cache writes. Main push/nightly runs retain writable registry
+caching and coverage upload. PR runs require two GPUs so distributed tests
+cannot silently skip.
+
+The controller and GPU action are loaded from the workflow's trusted revision
+on `main`, separately from the PR source checkout. This workflow must first be
+merged into `main` before comment commands, the new dispatch inputs, and the
+controller can be used. Its active execution policy must allow `issue_comment`
+as well as `workflow_dispatch`, `push`, and `schedule`; retain the designated
+maintainer actor allowlist. Regular comments and commands on issues do not
+schedule GPU work.
+The existing required check remains enforced, so the initial rollout needs an
+explicit maintainer-approved bootstrap; this PR does not bypass the ruleset.
+
+Maintainer authorization does not isolate the runner. The policy's workflow
+path restriction does not cover another workflow targeting the same runner.
+Runner access restrictions and host isolation remain separate requirements.
+
 ## Developer Certificate of Origin
 
 By contributing to nvSubquadratic, you agree to the Developer Certificate of Origin (DCO). The DCO is a lightweight way to certify that you wrote, or otherwise have the right to submit, the code you are contributing to the project. Here is the full text of the DCO, reformatted for readability:

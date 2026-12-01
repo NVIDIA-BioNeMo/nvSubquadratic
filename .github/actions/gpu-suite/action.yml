@@ -1,0 +1,112 @@
+name: GPU suite
+description: Build and test the selected source tree using trusted CI steps
+inputs:
+  source-path:
+    description: Path to the source checkout
+    required: true
+  image-tag:
+    description: Unique image tag for this run and attempt
+    required: true
+  write-cache:
+    description: Allow registry cache writes for trusted main runs only
+    default: "false"
+  upload-coverage:
+    description: Upload coverage for trusted main runs only
+    default: "false"
+  codecov-token:
+    description: Codecov token, supplied only to trusted main runs
+    default: ""
+  require-multiple-gpus:
+    description: Fail if distributed tests cannot run
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Log in to GHCR
+      uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+
+    - name: Configure writable build cache
+      if: inputs.write-cache == 'true'
+      uses: int128/docker-build-cache-config-action@v1
+      id: cache
+      with:
+        image: ghcr.io/nvidia-bionemo/nvsubquadratic/ci-cache
+
+    - name: Build image
+      uses: docker/build-push-action@v5
+      with:
+        context: ${{ inputs.source-path }}
+        load: true
+        build-args: |
+          TORCH_CUDA_ARCH_LIST=9.0
+        tags: nvsubquadratic-ci:${{ inputs.image-tag }}
+        cache-from: |
+          ${{ steps.cache.outputs.cache-from }}
+          type=registry,ref=ghcr.io/nvidia-bionemo/nvsubquadratic/ci-cache:main
+        cache-to: ${{ inputs.write-cache == 'true' && steps.cache.outputs.cache-to || '' }}
+
+    - name: Run pytest
+      shell: bash
+      working-directory: ${{ inputs.source-path }}
+      env:
+        IMAGE_TAG: ${{ inputs.image-tag }}
+      run: |
+        # The image's ubuntu UID may differ from the runner's. Coverage must
+        # survive --rm and remain writable from the test container.
+        mkdir -p coverage
+        chmod 777 coverage
+        docker run --rm --gpus all \
+          -v "$PWD/coverage:/coverage" \
+          "nvsubquadratic-ci:$IMAGE_TAG" \
+          python -m pytest nvsubquadratic/ tests/ -v --tb=short \
+            --cov-report=xml:/coverage/coverage.xml
+
+    - name: Upload coverage to Codecov
+      if: always() && inputs.upload-coverage == 'true'
+      uses: codecov/codecov-action@v5
+      continue-on-error: true
+      with:
+        working-directory: ${{ inputs.source-path }}
+        files: coverage/coverage.xml
+        fail_ci_if_error: false
+        token: ${{ inputs.codecov-token }}
+
+    - name: Run distributed CP tests
+      shell: bash
+      env:
+        IMAGE_TAG: ${{ inputs.image-tag }}
+        REQUIRE_MULTIPLE_GPUS: ${{ inputs.require-multiple-gpus }}
+      run: |
+        # Reject unexpected output instead of silently skipping the tests.
+        GPU_COUNT=$(docker run --rm --gpus all \
+          "nvsubquadratic-ci:$IMAGE_TAG" \
+          python -c "import torch; print(torch.cuda.device_count())" | tail -n 1)
+        if ! [[ "$GPU_COUNT" =~ ^[0-9]+$ ]]; then
+          echo "::error::Could not read the GPU count (got '$GPU_COUNT')"
+          exit 1
+        fi
+        if [ "$GPU_COUNT" -ge 2 ]; then
+          docker run --rm --gpus all --ipc=host \
+            "nvsubquadratic-ci:$IMAGE_TAG" \
+            torchrun --nproc_per_node=2 \
+              tests/modules/torchrun_sequence_mixer_cp_test.py \
+              --context_parallel_size=2 --dtype=float32
+        elif [ "$REQUIRE_MULTIPLE_GPUS" = true ]; then
+          echo "::error::GPU regression requires 2+ visible GPUs; found $GPU_COUNT"
+          exit 1
+        else
+          echo "::warning::Skipping distributed CP tests: $GPU_COUNT GPU(s) visible, need 2+"
+        fi
+
+    - name: Clean up old images
+      if: always()
+      shell: bash
+      run: docker image prune -f --filter "until=24h"
