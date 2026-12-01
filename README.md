@@ -1,12 +1,15 @@
 # nvSubquadratic
 
-[![GPU tests](https://github.com/NVIDIA-BioNeMo/nvSubquadratic/actions/workflows/gpu-tests.yml/badge.svg?branch=main)](https://github.com/NVIDIA-BioNeMo/nvSubquadratic/actions/workflows/gpu-tests.yml?query=branch%3Amain)
+**Main push:** [![GPU tests on main pushes](https://github.com/NVIDIA-BioNeMo/nvSubquadratic/actions/workflows/gpu-tests.yml/badge.svg?branch=main&event=push)](https://github.com/NVIDIA-BioNeMo/nvSubquadratic/actions/workflows/gpu-tests.yml?query=branch%3Amain+event%3Apush)
+**Nightly:** [![Nightly GPU tests](https://github.com/NVIDIA-BioNeMo/nvSubquadratic/actions/workflows/gpu-tests.yml/badge.svg?branch=main&event=schedule)](https://github.com/NVIDIA-BioNeMo/nvSubquadratic/actions/workflows/gpu-tests.yml?query=branch%3Amain+event%3Aschedule)
 [![GPU runner](https://github.com/NVIDIA-BioNeMo/nvSubquadratic/actions/workflows/gpu-runner-watchdog.yml/badge.svg)](https://github.com/NVIDIA-BioNeMo/nvSubquadratic/actions/workflows/gpu-runner-watchdog.yml)
 [![Lint](https://github.com/NVIDIA-BioNeMo/nvSubquadratic/actions/workflows/lint.yml/badge.svg?branch=main)](https://github.com/NVIDIA-BioNeMo/nvSubquadratic/actions/workflows/lint.yml?query=branch%3Amain)
 
-*GPU tests* is the latest result on `main`. *GPU runner* goes red when the self-hosted GPU runner
-has not completed its hourly heartbeat for 4 hours — check it before trusting *GPU tests*, which
-keeps its last result while runs wait for a down runner.
+*Main push* shows the latest push-triggered GPU regression on `main`; *Nightly*
+shows the latest scheduled regression. Comment authorization and manual runs do
+not affect either badge. *GPU runner* goes red when the self-hosted runner has
+not completed its hourly heartbeat for 4 hours — check it before trusting the
+regression badges, which keep their last results while runs wait for a down runner.
 
 A unified PyTorch-native library for subquadratic alternatives to quadratic attention methods.
 
@@ -232,7 +235,11 @@ see the rendered docstring, or run `help(SomeClass)` in a REPL.
 
 ### CI
 
-GPU tests run automatically on pull requests via a self-hosted runner.
+GPU regression runs on `main` pushes and nightly schedules via the self-hosted
+Colossus runner. PR GPU tests require an authorized maintainer's
+`/gpu-test FULL_REVIEWED_HEAD_SHA` comment or manual dispatch; see the
+[maintainer GPU instructions](CONTRIBUTING.md#maintainer-requested-gpu-checks).
+Lightweight PR checks run on GitHub-hosted runners.
 Runner provisioning is maintained out-of-tree; contact the maintainers for access.
 
 ### Pre-commit Hooks

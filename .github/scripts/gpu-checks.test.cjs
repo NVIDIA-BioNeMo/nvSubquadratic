@@ -7,6 +7,16 @@ const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
 const MERGE = 'c'.repeat(40);
 const OTHER = 'd'.repeat(40);
+const STATUS_CONTEXT = 'gpu-tests-reviewed';
+const RUN_URL = 'https://github.com/NVIDIA-BioNeMo/nvSubquadratic/actions/runs/42';
+
+function assertStatus({ description, ...request }, state) {
+  assert.deepEqual(request, {
+    owner: 'NVIDIA-BioNeMo', repo: 'nvSubquadratic', sha: HEAD,
+    context: STATUS_CONTEXT, state, target_url: RUN_URL,
+  });
+  assert.ok(description && description.length <= 140);
+}
 
 function fixture() {
   const context = {
@@ -23,13 +33,11 @@ function fixture() {
       base: { ref: 'main', sha: BASE, repo: { full_name: 'NVIDIA-BioNeMo/nvSubquadratic' } },
     },
     merge: { sha: MERGE, parents: [{ sha: BASE }, { sha: HEAD }] },
-    creates: [], updates: [], failures: [], outputs: {}, calls: 0,
+    posts: [], failures: [], outputs: {}, calls: 0,
+    statuses: [{ context: STATUS_CONTEXT, target_url: RUN_URL, state: 'pending',
+      creator: { login: 'github-actions[bot]' } }],
     permission: 'write',
     reactions: [], reactionsCreated: [], reactionsDeleted: [], warnings: [],
-  };
-  state.check = {
-    id: 7, name: 'gpu-tests', head_sha: HEAD, app: { id: 15368 },
-    external_id: `gpu-pr:42:156:${HEAD}:${MERGE}`,
   };
   const github = { rest: {
     pulls: { get: async () => {
@@ -37,11 +45,21 @@ function fixture() {
       if (state.getPull) return { data: await state.getPull() };
       return { data: state.pull };
     } },
-    repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission: state.permission } }),
+    repos: {
+      getCollaboratorPermissionLevel: async () => ({ data: { permission: state.permission } }),
       getCommit: async request => {
-      assert.equal(request.ref, MERGE);
-      return { data: state.merge };
-    } },
+        assert.equal(request.ref, MERGE);
+        return { data: state.merge };
+      },
+      createCommitStatus: async request => {
+        if (state.statusPostError) throw new Error('Status API unavailable');
+        state.posts.push(request);
+        const posted = { ...request, creator: { login: 'github-actions[bot]' } };
+        state.statuses.unshift(posted);
+        return { data: posted };
+      },
+      listCommitStatusesForRef: async () => {},
+    },
     issues: { getComment: async () => {
       if (state.commentError) throw new Error('Comment unavailable');
       return { data: state.comment };
@@ -66,16 +84,18 @@ function fixture() {
         return {};
       },
     },
-    checks: {
-      create: async request => { state.creates.push(request); return { data: state.check }; },
-      get: async request => { assert.equal(request.check_run_id, 7); return { data: state.check }; },
-      update: async request => { state.updates.push(request); return { data: request }; },
-    },
   } };
   github.paginate = async (method, request) => {
     assert.equal(method, github.rest.reactions.listForIssueComment);
     assert.equal(request.per_page, 100);
     return (await method(request)).data;
+  };
+  github.paginate.iterator = async function* (method, request) {
+    assert.equal(method, github.rest.repos.listCommitStatusesForRef);
+    assert.deepEqual(request, { owner: 'NVIDIA-BioNeMo', repo: 'nvSubquadratic', ref: HEAD, per_page: 100 });
+    for (let offset = 0; offset < state.statuses.length; offset += request.per_page) {
+      yield { data: state.statuses.slice(offset, offset + request.per_page) };
+    }
   };
   const core = {
     setOutput: (name, value) => { state.outputs[name] = String(value); },
@@ -84,7 +104,7 @@ function fixture() {
   };
   return {
     github, context, core, state, sleep: async () => {}, triggeringActor: context.actor,
-    target: { pr_number: '156', head_sha: HEAD, base_sha: BASE, test_sha: MERGE, check_id: '7' },
+    target: { pr_number: '156', head_sha: HEAD, base_sha: BASE, test_sha: MERGE },
   };
 }
 
@@ -104,7 +124,7 @@ test('acknowledges an accepted command on its original comment after validation'
   const f = commentFixture();
   const target = await handleRequest(f);
   assert.equal(target.head_sha, HEAD);
-  assert.equal(f.state.creates.length, 1);
+  assert.equal(f.state.posts.length, 1);
   assert.deepEqual(f.state.reactionsCreated.map(r => [r.comment_id, r.content]), [[100, '+1']]);
 });
 
@@ -117,7 +137,7 @@ for (const [name, change, message] of [
     const f = commentFixture();
     change(f);
     await assert.rejects(handleRequest(f), message);
-    assert.equal(f.state.creates.length, 0);
+    assert.equal(f.state.posts.length, 0);
     assert.equal(f.state.outputs.mode, undefined);
     assert.deepEqual(f.state.reactionsCreated.map(r => r.content), ['-1']);
   });
@@ -196,15 +216,23 @@ test('reaction delivery failure cannot hide a rejected command', async () => {
   f.state.reactionError = 'list';
   await assert.rejects(handleRequest(f), /Usage:/);
   assert.equal(f.state.warnings.length, 1);
-  assert.equal(f.state.creates.length, 0);
+  assert.equal(f.state.posts.length, 0);
   assert.equal(f.state.outputs.mode, undefined);
 });
 
+test('rejects the command when the pending status cannot be published', async () => {
+  const f = commentFixture();
+  f.state.statusPostError = true;
+  await assert.rejects(handleRequest(f), /Status API unavailable/);
+  assert.equal(f.state.outputs.mode, undefined);
+  assert.deepEqual(f.state.reactionsCreated.map(r => r.content), ['-1']);
+});
+
 for (const gpuResult of ['success', 'failure']) {
-  test(`GPU ${gpuResult} is reported only through the check, without changing request reactions`, async () => {
+  test(`GPU ${gpuResult} is reported in the commit status without changing request reactions`, async () => {
     const f = fixture();
     await finish({ ...f, gpuResult });
-    assert.equal(f.state.updates[0].conclusion, gpuResult);
+    assertStatus(f.state.posts[0], gpuResult);
     assert.deepEqual(f.state.reactionsCreated, []);
     assert.deepEqual(f.state.reactionsDeleted, []);
   });
@@ -216,7 +244,7 @@ test('a maintainer comment authorizes exactly the reviewed SHA on its PR', async
   assert.equal(f.state.outputs.mode, 'pr');
   assert.equal(f.state.outputs.head_sha, HEAD);
   assert.equal(f.state.outputs.pr_number, '156');
-  assert.equal(f.state.creates[0].head_sha, HEAD);
+  assertStatus(f.state.posts[0], 'pending');
 });
 
 test('accepts surrounding whitespace and uppercase SHA without interpreting shell text', async () => {
@@ -231,7 +259,7 @@ for (const body of ['', 'Looks good', `> /gpu-test ${HEAD}`, `/gpu-tests ${HEAD}
     const f = commentFixture(body);
     await prepare(f);
     assert.deepEqual(f.state.outputs, { mode: 'ignored' });
-    assert.equal(f.state.creates.length, 0);
+    assert.equal(f.state.posts.length, 0);
   });
 }
 
@@ -241,7 +269,7 @@ for (const body of ['/gpu-test', '/gpu-test abc123', `/gpu-test ${HEAD} extra`,
   test(`rejects malformed authorization: ${JSON.stringify(body)}`, async () => {
     const f = commentFixture(body);
     await assert.rejects(prepare(f), /Usage:/);
-    assert.equal(f.state.creates.length, 0);
+    assert.equal(f.state.posts.length, 0);
   });
 }
 
@@ -254,7 +282,7 @@ for (const [name, change] of Object.entries({
     change(f);
     await prepare(f);
     assert.deepEqual(f.state.outputs, { mode: 'ignored' });
-    assert.equal(f.state.creates.length, 0);
+    assert.equal(f.state.posts.length, 0);
   });
 }
 
@@ -273,7 +301,7 @@ for (const [name, change] of Object.entries({
     const f = commentFixture();
     change(f);
     await assert.rejects(prepare(f));
-    assert.equal(f.state.creates.length, 0);
+    assert.equal(f.state.posts.length, 0);
     assert.equal(f.state.outputs.mode, undefined);
   });
 }
@@ -281,27 +309,24 @@ for (const [name, change] of Object.entries({
 test('a reviewed fork PR tests its verified merge and publishes on its head SHA', async () => {
   const f = fixture();
   f.state.pull.head.repo = { full_name: 'contributor/fork' };
-  await prepare(f);
-  assert.equal(f.state.outputs.test_sha, MERGE);
-  assert.equal(f.state.outputs.head_sha, HEAD);
-  assert.equal(f.state.outputs.base_sha, BASE);
-  assert.equal(f.state.outputs.mode, 'pr');
-  assert.equal(f.state.outputs.check_id, '7');
-  assert.equal(f.state.creates[0].head_sha, HEAD);
-  assert.equal(f.state.creates[0].status, 'in_progress');
-  await finish({ ...f, gpuResult: 'success' });
-  assert.equal(f.state.updates[0].conclusion, 'success');
+  f.state.statuses = [];
+  const target = await prepare(f);
+  assert.deepEqual(f.state.outputs, { mode: 'pr', pr_number: '156', head_sha: HEAD,
+    base_sha: BASE, test_sha: MERGE });
+  assertStatus(f.state.posts[0], 'pending');
+  await finish({ ...f, target, gpuResult: 'success' });
+  assertStatus(f.state.posts[1], 'success');
   assert.deepEqual(f.state.failures, []);
 });
 
 for (const eventName of ['push', 'schedule', 'workflow_dispatch']) {
-  test(`${eventName} without PR inputs tests the event's main revision without a synthetic PR check`, async () => {
+  test(`${eventName} without PR inputs tests the event's main revision without a PR status`, async () => {
     const f = fixture();
     f.context.eventName = eventName;
     f.context.payload = {};
     await prepare(f);
     assert.deepEqual(f.state.outputs, { mode: 'main', test_sha: BASE });
-    assert.equal(f.state.creates.length, 0);
+    assert.equal(f.state.posts.length, 0);
     assert.equal(f.state.calls, 0);
   });
 }
@@ -327,11 +352,11 @@ const invalid = {
   'unexpected merge parent count': f => { f.state.merge.parents.pop(); },
 };
 for (const [name, change] of Object.entries(invalid)) {
-  test(`rejects ${name} before creating a check or scheduling GPU work`, async () => {
+  test(`rejects ${name} before publishing a status or scheduling GPU work`, async () => {
     const f = fixture();
     change(f);
     await assert.rejects(prepare(f));
-    assert.equal(f.state.creates.length, 0);
+    assert.equal(f.state.posts.length, 0);
     assert.equal(f.state.outputs.mode, undefined);
   });
 }
@@ -351,18 +376,18 @@ test('rejects a head update while GitHub computes mergeability', async () => {
     head: { sha: f.state.calls === 1 ? HEAD : OTHER },
   });
   await assert.rejects(prepare(f), /head changed/);
-  assert.equal(f.state.creates.length, 0);
+  assert.equal(f.state.posts.length, 0);
 });
 
-for (const [gpuResult, conclusion] of [
-  ['success', 'success'], ['failure', 'failure'], ['cancelled', 'cancelled'],
+for (const [gpuResult, status] of [
+  ['success', 'success'], ['failure', 'failure'], ['cancelled', 'error'],
   ['skipped', 'failure'], ['timed_out', 'failure'], ['', 'failure'],
 ]) {
-  test(`reports GPU result '${gpuResult}' as '${conclusion}'`, async () => {
+  test(`reports GPU result '${gpuResult}' as '${status}'`, async () => {
     const f = fixture();
     await finish({ ...f, gpuResult });
-    assert.equal(f.state.updates[0].conclusion, conclusion);
-    assert.equal(f.state.failures.length, conclusion === 'success' ? 0 : 1);
+    assertStatus(f.state.posts[0], status);
+    assert.equal(f.state.failures.length, status === 'success' ? 0 : 1);
   });
 }
 
@@ -376,30 +401,51 @@ for (const [name, change] of Object.entries({
     const f = fixture();
     change(f);
     await finish({ ...f, gpuResult: 'success' });
-    assert.equal(f.state.updates[0].conclusion, 'failure');
+    assertStatus(f.state.posts[0], 'failure');
     assert.equal(f.state.failures.length, 1);
   });
 }
 
 for (const [name, change] of Object.entries({
-  'another run': f => { f.state.check.external_id = 'another-run'; },
-  'another head': f => { f.state.check.head_sha = OTHER; },
-  'another check name': f => { f.state.check.name = 'lint'; },
-  'another app': f => { f.state.check.app.id = 123; },
+  'missing prior status': f => { f.state.statuses = []; },
+  'different context': f => { f.state.statuses[0].context = 'lint'; },
+  'different creator': f => { f.state.statuses[0].creator.login = 'another[bot]'; },
   'malformed target': f => { f.target.test_sha = 'main'; },
-  'unsafe check ID': f => { f.target.check_id = '999999999999999999'; },
+  'unsafe PR integer': f => { f.target.pr_number = '999999999999999999'; },
 })) {
-  test(`cannot overwrite a check bound to ${name}`, async () => {
+  test(`cannot publish a terminal status with ${name}`, async () => {
     const f = fixture();
     change(f);
     await assert.rejects(finish({ ...f, gpuResult: 'success' }));
-    assert.equal(f.state.updates.length, 0);
+    assert.equal(f.state.posts.length, 0);
   });
 }
+
+test('finds the latest GPU status when other contexts fill the first page', async () => {
+  const f = fixture();
+  f.state.statuses.unshift(...Array.from({ length: 100 }, () => ({ context: 'other-ci' })));
+  await finish({ ...f, gpuResult: 'success' });
+  assertStatus(f.state.posts[0], 'success');
+});
+
+test('an earlier GPU run cannot replace a newer request on the same head', async () => {
+  const f = fixture();
+  f.state.statuses.unshift({ ...f.state.statuses[0], target_url: RUN_URL.replace(/42$/, '43') });
+  await finish({ ...f, gpuResult: 'success' });
+  assert.equal(f.state.posts.length, 0);
+  assert.equal(f.state.warnings.length, 1);
+});
+
+test('retries from the same workflow run may replace its own previous result', async () => {
+  const f = fixture();
+  await finish({ ...f, gpuResult: 'failure' });
+  await finish({ ...f, gpuResult: 'success' });
+  assert.deepEqual(f.state.posts.map(request => request.state), ['failure', 'success']);
+});
 
 test('workflow cancellation cannot pass a completed GPU job', async () => {
   const f = fixture();
   await finish({ ...f, gpuResult: 'success', workflowCancelled: true });
-  assert.equal(f.state.updates[0].conclusion, 'cancelled');
+  assertStatus(f.state.posts[0], 'error');
   assert.equal(f.state.failures.length, 1);
 });

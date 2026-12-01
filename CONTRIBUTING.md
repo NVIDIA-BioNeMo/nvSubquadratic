@@ -74,8 +74,8 @@ requesting execution on the self-hosted runner.
    After hosted validation, `github-actions[bot]` reacts to the command with
    **👍 accepted** or **👎 rejected**. A retry replaces only the bot's opposite
    acknowledgment; human reactions remain untouched. The symbols acknowledge
-   the request, not the test result. Pass/fail remains in the required
-   `gpu-tests` check. Rejection details are in **Actions → GPU tests**. A policy
+   the request. The `gpu-tests-reviewed` status shows the result and links to
+   the GPU run. Rejection details are in **Actions → GPU tests**. A policy
    block before workflow execution cannot receive a reaction, and reaction API
    failures are logged without changing authorization or test results.
 
@@ -93,11 +93,11 @@ requesting execution on the self-hosted runner.
 The hosted controller rejects a changed head, closed PR, wrong base branch, or
 unavailable/conflicting merge. It verifies the parents of GitHub's merge commit
 and tests that immutable merge revision. A separate hosted job publishes the
-`gpu-tests` check on the reviewed PR head, using GitHub's GPU job result rather
-than an artifact or success flag supplied by PR code. Changes to the head or
-base during execution fail the check and require a new request. Cancellation,
-skipped GPU execution, or test failure never produce a passing check. A run
-that cannot publish a result remains blocking and needs investigation.
+`gpu-tests-reviewed` commit status on the reviewed PR head, using GitHub's GPU
+job result. Changes to the head or base during execution fail the status and
+require a new request. Cancellation, skipped GPU execution, and test failures
+report a non-passing status. A run that cannot publish a result leaves its
+status pending and needs investigation.
 
 PR GPU jobs receive read-only repository/package permissions, no Codecov token,
 and no registry-cache writes. Main push/nightly runs retain writable registry

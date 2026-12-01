@@ -26,6 +26,8 @@ permissions:
 
 jobs:
   heartbeat:
+    # Manual dispatch can select a branch; run host health checks only on main.
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, gpu, colossus]
     timeout-minutes: 10
     steps:

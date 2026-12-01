@@ -1,7 +1,7 @@
 name: GPU tests
 
 # The execution policy restricts this workflow's actors and events. A manual
-# PR request must name the exact reviewed head; validation and check publishing
+# PR request must name the exact reviewed head; validation and status publishing
 # run on hosted machines using only control code from the workflow revision.
 on:
   issue_comment:
@@ -38,26 +38,30 @@ jobs:
        (github.event.issue.pull_request && contains(github.event.comment.body, '/gpu-test')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # Serialize status writes with publish, including across requests for the
+    # same commit. Queue writers without holding the lock during GPU execution.
+    concurrency:
+      group: reviewed-gpu-status-writer
+      queue: max
     permissions:
       contents: read
       # PR-comment reactions need write access to the pull request as well.
       pull-requests: write
       # Only this hosted controller receives reaction-write permissions.
       issues: write
-      checks: write
+      statuses: write
     outputs:
       mode: ${{ steps.target.outputs.mode }}
       pr_number: ${{ steps.target.outputs.pr_number }}
       head_sha: ${{ steps.target.outputs.head_sha }}
       base_sha: ${{ steps.target.outputs.base_sha }}
       test_sha: ${{ steps.target.outputs.test_sha }}
-      check_id: ${{ steps.target.outputs.check_id }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-      - name: Validate reviewed revision and start its check
+      - name: Validate reviewed revision and set its status to pending
         id: target
         uses: actions/github-script@v7
         env:
@@ -132,12 +136,15 @@ jobs:
     if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.mode == 'pr'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: reviewed-gpu-status-writer
+      queue: max
     permissions:
       contents: read
       pull-requests: read
-      checks: write
+      statuses: write
     steps:
-      - name: Check out trusted check publisher
+      - name: Check out trusted status publisher
         if: always()
         uses: actions/checkout@v4
         with:
@@ -155,7 +162,6 @@ jobs:
           HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
           TEST_SHA: ${{ needs.prepare.outputs.test_sha }}
-          CHECK_ID: ${{ needs.prepare.outputs.check_id }}
           GPU_RESULT: ${{ needs.gpu-pr.result }}
           WORKFLOW_CANCELLED: ${{ steps.cancellation.outputs.cancelled }}
         with:
@@ -165,7 +171,6 @@ jobs:
               target: {
                 pr_number: process.env.PR_NUMBER, head_sha: process.env.HEAD_SHA,
                 base_sha: process.env.BASE_SHA, test_sha: process.env.TEST_SHA,
-                check_id: process.env.CHECK_ID,
               },
               gpuResult: process.env.GPU_RESULT,
               workflowCancelled: process.env.WORKFLOW_CANCELLED === 'true',

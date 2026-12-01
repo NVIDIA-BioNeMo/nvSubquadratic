@@ -1,6 +1,6 @@
 // Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 // Control-plane code: run only from the trusted workflow revision, on hosted runners.
-const CHECK_NAME = 'gpu-tests';
+const STATUS_CONTEXT = 'gpu-tests-reviewed';
 const SHA = /^[0-9a-f]{40}$/;
 
 function repository(context) {
@@ -11,8 +11,12 @@ function runUrl(context) {
   return `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
 }
 
-function binding(context, number, head, merge) {
-  return `gpu-pr:${context.runId}:${number}:${head}:${merge}`;
+function publishStatus(github, context, sha, state, description) {
+  return github.rest.repos.createCommitStatus({
+    ...repository(context), sha, state, description,
+    context: STATUS_CONTEXT,
+    target_url: runUrl(context),
+  });
 }
 
 function isCommandComment(context) {
@@ -129,21 +133,10 @@ async function prepare({ github, context, core, triggeringActor,
       merge.parents[0].sha !== baseSha || merge.parents[1].sha !== expectedSha) {
     throw new Error('The PR merge commit does not contain exactly the reviewed head and current base.');
   }
-  const { data: check } = await github.rest.checks.create({
-    ...repo,
-    name: CHECK_NAME,
-    head_sha: expectedSha,
-    status: 'in_progress',
-    external_id: binding(context, number, expectedSha, mergeSha),
-    details_url: runUrl(context),
-    output: {
-      title: 'Maintainer-requested GPU tests',
-      summary: `PR #${number}; reviewed head ${expectedSha}; base ${baseSha}; tested merge ${mergeSha}. GPU execution may still be queued.`,
-    },
-  });
+  await publishStatus(github, context, expectedSha, 'pending', 'Reviewed GPU tests queued or running');
   const target = {
     mode: 'pr', pr_number: number, head_sha: expectedSha,
-    base_sha: baseSha, test_sha: mergeSha, check_id: check.id,
+    base_sha: baseSha, test_sha: mergeSha,
   };
   for (const [name, value] of Object.entries(target)) core.setOutput(name, value);
   return target;
@@ -166,39 +159,45 @@ async function finish({ github, context, core, target, gpuResult, workflowCancel
   const number = Number(target.pr_number);
   if (!Number.isSafeInteger(number) || number < 1 ||
       !SHA.test(target.head_sha || '') || !SHA.test(target.base_sha || '') ||
-      !SHA.test(target.test_sha || '') || !/^[1-9][0-9]*$/.test(String(target.check_id)) ||
-      !Number.isSafeInteger(Number(target.check_id))) {
+      !SHA.test(target.test_sha || '')) {
     throw new Error('Missing or invalid trusted preparation outputs.');
   }
-  const checkId = Number(target.check_id);
-  const { data: check } = await github.rest.checks.get({ ...repo, check_run_id: checkId });
-  if (check.name !== CHECK_NAME || check.head_sha !== target.head_sha ||
-      check.app.id !== 15368 ||
-      check.external_id !== binding(context, number, target.head_sha, target.test_sha)) {
-    throw new Error('Refusing to update a check that is not bound to this GPU run and reviewed commit.');
+
+  // Statuses are append-only and returned newest first. The hosted writer jobs
+  // share a concurrency group so a new request cannot write between this read
+  // and the result write. The run URL also works for a retry of failed jobs.
+  let latest;
+  for await (const { data } of github.paginate.iterator(github.rest.repos.listCommitStatusesForRef, {
+    ...repo, ref: target.head_sha, per_page: 100,
+  })) {
+    latest = data.find(status => status.context.toLowerCase() === STATUS_CONTEXT);
+    if (latest) break;
+  }
+  if (latest?.creator?.login !== 'github-actions[bot]') {
+    throw new Error('The reviewed commit has no trusted GPU status to update.');
+  }
+  if (latest.target_url !== runUrl(context)) {
+    core.warning('The latest GPU status belongs to another run. This result will not replace it.');
+    return;
   }
 
-  // No result or artifact produced by PR code can choose the check's SHA,
-  // identity, or conclusion. Only GitHub's job result is used here.
-  let conclusion = workflowCancelled ? 'cancelled' : gpuResult === 'success' ? 'success' :
-    gpuResult === 'cancelled' ? 'cancelled' : 'failure';
+  // Only GitHub's job result is used to determine whether the tests passed.
+  const wasCancelled = workflowCancelled || gpuResult === 'cancelled';
+  let state = wasCancelled ? 'error' : gpuResult === 'success' ? 'success' : 'failure';
+  let description = wasCancelled ? 'Reviewed GPU tests cancelled' :
+    state === 'success' ? 'Reviewed GPU tests passed' : 'Reviewed GPU tests did not pass';
   let summary = `GPU job: ${gpuResult}; workflow cancelled: ${workflowCancelled}. Reviewed head ${target.head_sha}; tested merge ${target.test_sha}; base ${target.base_sha}.`;
   try {
     const { data: pull } = await github.rest.pulls.get({ ...repo, pull_number: number });
     validatePull(pull, context, number, target.head_sha);
     if (pull.base.sha !== target.base_sha) throw new Error('The base branch changed.');
   } catch (error) {
-    conclusion = 'failure';
+    state = 'failure';
+    description = 'GPU result is stale or could not be verified. Request a new run.';
     summary += ` Result cannot authorize the current PR: ${error.message} Request a new run after review.`;
   }
-  await github.rest.checks.update({
-    ...repo,
-    check_run_id: checkId,
-    status: 'completed',
-    conclusion,
-    output: { title: `GPU tests: ${conclusion}`, summary },
-  });
-  if (conclusion !== 'success') core.setFailed(summary);
+  await publishStatus(github, context, target.head_sha, state, description);
+  if (state !== 'success') core.setFailed(summary);
 }
 
 module.exports = { prepare, handleRequest, finish };
