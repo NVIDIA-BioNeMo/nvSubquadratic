@@ -1,0 +1,181 @@
+// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { prepare, finish } = require('./gpu-checks.cjs');
+
+const HEAD = 'a'.repeat(40);
+const BASE = 'b'.repeat(40);
+const MERGE = 'c'.repeat(40);
+const OTHER = 'd'.repeat(40);
+
+function fixture() {
+  const context = {
+    repo: { owner: 'NVIDIA-BioNeMo', repo: 'nvSubquadratic' },
+    ref: 'refs/heads/main', eventName: 'workflow_dispatch', sha: BASE,
+    serverUrl: 'https://github.com', runId: 42,
+    payload: { inputs: { pr_number: '156', expected_sha: HEAD } },
+  };
+  const state = {
+    pull: {
+      number: 156, state: 'open', mergeable: true, merge_commit_sha: MERGE,
+      head: { sha: HEAD },
+      base: { ref: 'main', sha: BASE, repo: { full_name: 'NVIDIA-BioNeMo/nvSubquadratic' } },
+    },
+    merge: { sha: MERGE, parents: [{ sha: BASE }, { sha: HEAD }] },
+    creates: [], updates: [], failures: [], outputs: {}, calls: 0,
+  };
+  state.check = {
+    id: 7, name: 'gpu-tests', head_sha: HEAD, app: { id: 15368 },
+    external_id: `gpu-pr:42:156:${HEAD}:${MERGE}`,
+  };
+  const github = { rest: {
+    pulls: { get: async () => {
+      state.calls++;
+      if (state.getPull) return { data: await state.getPull() };
+      return { data: state.pull };
+    } },
+    repos: { getCommit: async request => {
+      assert.equal(request.ref, MERGE);
+      return { data: state.merge };
+    } },
+    checks: {
+      create: async request => { state.creates.push(request); return { data: state.check }; },
+      get: async request => { assert.equal(request.check_run_id, 7); return { data: state.check }; },
+      update: async request => { state.updates.push(request); return { data: request }; },
+    },
+  } };
+  const core = {
+    setOutput: (name, value) => { state.outputs[name] = String(value); },
+    setFailed: message => { state.failures.push(message); },
+  };
+  return {
+    github, context, core, state, sleep: async () => {},
+    target: { pr_number: '156', head_sha: HEAD, base_sha: BASE, test_sha: MERGE, check_id: '7' },
+  };
+}
+
+test('a reviewed fork PR tests its verified merge and publishes on its head SHA', async () => {
+  const f = fixture();
+  f.state.pull.head.repo = { full_name: 'contributor/fork' };
+  await prepare(f);
+  assert.equal(f.state.outputs.test_sha, MERGE);
+  assert.equal(f.state.outputs.head_sha, HEAD);
+  assert.equal(f.state.outputs.base_sha, BASE);
+  assert.equal(f.state.outputs.mode, 'pr');
+  assert.equal(f.state.outputs.check_id, '7');
+  assert.equal(f.state.creates[0].head_sha, HEAD);
+  assert.equal(f.state.creates[0].status, 'in_progress');
+  await finish({ ...f, gpuResult: 'success' });
+  assert.equal(f.state.updates[0].conclusion, 'success');
+  assert.deepEqual(f.state.failures, []);
+});
+
+for (const eventName of ['push', 'schedule', 'workflow_dispatch']) {
+  test(`${eventName} without PR inputs tests the event's main revision without a synthetic PR check`, async () => {
+    const f = fixture();
+    f.context.eventName = eventName;
+    f.context.payload = {};
+    await prepare(f);
+    assert.deepEqual(f.state.outputs, { mode: 'main', test_sha: BASE });
+    assert.equal(f.state.creates.length, 0);
+    assert.equal(f.state.calls, 0);
+  });
+}
+
+const invalid = {
+  'non-main dispatch': f => { f.context.ref = 'refs/heads/topic'; },
+  'pull_request event': f => { f.context.eventName = 'pull_request'; },
+  'missing reviewed SHA': f => { delete f.context.payload.inputs.expected_sha; },
+  'missing PR number': f => { delete f.context.payload.inputs.pr_number; },
+  'abbreviated SHA': f => { f.context.payload.inputs.expected_sha = 'abc123'; },
+  'non-numeric PR': f => { f.context.payload.inputs.pr_number = '156; echo injected'; },
+  'unsafe PR integer': f => { f.context.payload.inputs.pr_number = '999999999999999999'; },
+  'PR inputs on a push': f => { f.context.eventName = 'push'; },
+  'PR changed since review': f => { f.state.pull.head.sha = OTHER; },
+  'closed PR': f => { f.state.pull.state = 'closed'; },
+  'different target branch': f => { f.state.pull.base.ref = 'release'; },
+  'different base repository': f => { f.state.pull.base.repo.full_name = 'attacker/repo'; },
+  'merge conflict': f => { f.state.pull.mergeable = false; },
+  'merge computation never finishes': f => { f.state.pull.mergeable = null; },
+  'missing merge SHA': f => { f.state.pull.merge_commit_sha = null; },
+  'wrong merge head parent': f => { f.state.merge.parents[1].sha = OTHER; },
+  'wrong merge base parent': f => { f.state.merge.parents[0].sha = OTHER; },
+  'unexpected merge parent count': f => { f.state.merge.parents.pop(); },
+};
+for (const [name, change] of Object.entries(invalid)) {
+  test(`rejects ${name} before creating a check or scheduling GPU work`, async () => {
+    const f = fixture();
+    change(f);
+    await assert.rejects(prepare(f));
+    assert.equal(f.state.creates.length, 0);
+    assert.equal(f.state.outputs.mode, undefined);
+  });
+}
+
+test('retries pending mergeability, revalidating the reviewed SHA each time', async () => {
+  const f = fixture();
+  f.state.getPull = () => ({ ...f.state.pull, mergeable: f.state.calls === 1 ? null : true });
+  await prepare(f);
+  assert.equal(f.state.calls, 2);
+  assert.equal(f.state.outputs.test_sha, MERGE);
+});
+
+test('rejects a head update while GitHub computes mergeability', async () => {
+  const f = fixture();
+  f.state.getPull = () => ({
+    ...f.state.pull, mergeable: f.state.calls === 1 ? null : true,
+    head: { sha: f.state.calls === 1 ? HEAD : OTHER },
+  });
+  await assert.rejects(prepare(f), /head changed/);
+  assert.equal(f.state.creates.length, 0);
+});
+
+for (const [gpuResult, conclusion] of [
+  ['success', 'success'], ['failure', 'failure'], ['cancelled', 'cancelled'],
+  ['skipped', 'failure'], ['timed_out', 'failure'], ['', 'failure'],
+]) {
+  test(`reports GPU result '${gpuResult}' as '${conclusion}'`, async () => {
+    const f = fixture();
+    await finish({ ...f, gpuResult });
+    assert.equal(f.state.updates[0].conclusion, conclusion);
+    assert.equal(f.state.failures.length, conclusion === 'success' ? 0 : 1);
+  });
+}
+
+for (const [name, change] of Object.entries({
+  'new PR commit': f => { f.state.pull.head.sha = OTHER; },
+  'new main commit': f => { f.state.pull.base.sha = OTHER; },
+  'closed PR': f => { f.state.pull.state = 'closed'; },
+  'unavailable PR API': f => { f.state.getPull = () => { throw new Error('API unavailable'); }; },
+})) {
+  test(`fails closed despite successful GPU execution after ${name}`, async () => {
+    const f = fixture();
+    change(f);
+    await finish({ ...f, gpuResult: 'success' });
+    assert.equal(f.state.updates[0].conclusion, 'failure');
+    assert.equal(f.state.failures.length, 1);
+  });
+}
+
+for (const [name, change] of Object.entries({
+  'another run': f => { f.state.check.external_id = 'another-run'; },
+  'another head': f => { f.state.check.head_sha = OTHER; },
+  'another check name': f => { f.state.check.name = 'lint'; },
+  'another app': f => { f.state.check.app.id = 123; },
+  'malformed target': f => { f.target.test_sha = 'main'; },
+  'unsafe check ID': f => { f.target.check_id = '999999999999999999'; },
+})) {
+  test(`cannot overwrite a check bound to ${name}`, async () => {
+    const f = fixture();
+    change(f);
+    await assert.rejects(finish({ ...f, gpuResult: 'success' }));
+    assert.equal(f.state.updates.length, 0);
+  });
+}
+
+test('workflow cancellation cannot pass a completed GPU job', async () => {
+  const f = fixture();
+  await finish({ ...f, gpuResult: 'success', workflowCancelled: true });
+  assert.equal(f.state.updates[0].conclusion, 'cancelled');
+  assert.equal(f.state.failures.length, 1);
+});

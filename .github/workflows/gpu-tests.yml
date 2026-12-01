@@ -1,126 +1,160 @@
 name: GPU tests
 
-# Run the Colossus suite only for main: push, nightly, or manual dispatch.
-# PR code must not execute on this self-hosted runner. The repository's
-# required gpu-tests PR check is managed separately from this workflow.
-
+# The execution policy restricts this workflow's actors and events. A manual
+# PR request must name the exact reviewed head; validation and check publishing
+# run on hosted machines using only control code from the workflow revision.
 on:
   push:
     branches: [main]
   workflow_dispatch:
-  # Rebuild and run the full GPU regression suite on main even without commits.
-  # 09:23 UTC is 01:23 PST / 02:23 PDT, away from the busy start of the hour.
+    inputs:
+      pr_number:
+        description: "Reviewed PR number (leave both inputs empty to test main)"
+        type: string
+        default: ""
+      expected_sha:
+        description: "Full 40-character PR head SHA reviewed for GPU execution"
+        type: string
+        default: ""
   schedule:
     - cron: "23 9 * * *"
 
-# Preserve each main run when a newer commit is pushed
 concurrency:
-  # Nightly runs must not replace pending push or manually dispatched runs.
-  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
+  group: ${{ github.workflow }}-${{ inputs.pr_number || (github.event_name == 'schedule' && 'nightly' || github.ref) }}
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  # Runs on a self-hosted Colossus GPU runner; provisioning is out-of-tree.
-  # GHCR registry cache means even a fresh runner skips the Apex compile (~30 min)
-  # by pulling cached layers. Warm runs (code-only changes) are ~5 min.
-  gpu-tests:
-    # Also restrict manual dispatches to main; they can otherwise select a branch.
+  prepare:
     if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
+    outputs:
+      mode: ${{ steps.target.outputs.mode }}
+      pr_number: ${{ steps.target.outputs.pr_number }}
+      head_sha: ${{ steps.target.outputs.head_sha }}
+      base_sha: ${{ steps.target.outputs.base_sha }}
+      test_sha: ${{ steps.target.outputs.test_sha }}
+      check_id: ${{ steps.target.outputs.check_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Validate reviewed revision and start its check
+        id: target
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { prepare } = require('./.github/scripts/gpu-checks.cjs');
+            await prepare({ github, context, core });
+
+  gpu-main:
+    name: Main GPU regression
+    needs: prepare
+    if: needs.prepare.outputs.mode == 'main'
     runs-on: [self-hosted, gpu, colossus]
     timeout-minutes: 120
     permissions:
       contents: read
       packages: write
-
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
+      - name: Check out trusted CI action
+        uses: actions/checkout@v4
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Configure build cache
-        uses: int128/docker-build-cache-config-action@v1
-        id: cache
+          ref: ${{ github.workflow_sha }}
+          path: controller
+          persist-credentials: false
+      - name: Check out main revision
+        uses: actions/checkout@v4
         with:
-          image: ghcr.io/nvidia-bionemo/nvsubquadratic/ci-cache
-
-      - name: Build image
-        uses: docker/build-push-action@v5
+          ref: ${{ needs.prepare.outputs.test_sha }}
+          path: source
+          persist-credentials: false
+      - uses: ./controller/.github/actions/gpu-suite
         with:
-          context: .
-          load: true
-          build-args: |
-            TORCH_CUDA_ARCH_LIST=9.0
-          tags: |
-            nvsubquadratic-ci:${{ github.sha }}
-            nvsubquadratic-ci:latest
-          cache-from: |
-            ${{ steps.cache.outputs.cache-from }}
-            type=registry,ref=ghcr.io/nvidia-bionemo/nvsubquadratic/ci-cache:main
-          cache-to: ${{ steps.cache.outputs.cache-to }}
+          source-path: source
+          image-tag: ${{ github.run_id }}-${{ github.run_attempt }}-main
+          write-cache: "true"
+          upload-coverage: "true"
+          codecov-token: ${{ secrets.CODECOV_TOKEN }}
+          require-multiple-gpus: ${{ github.event_name == 'schedule' }}
 
-      - name: Run pytest
-        run: |
-          # pytest runs inside the container, so coverage has to be written to a
-          # bind mount or it disappears with --rm. The image runs as USER ubuntu
-          # (Dockerfile:218), whose uid need not match the runner's, hence 777.
-          mkdir -p "${{ github.workspace }}/coverage"
-          chmod 777 "${{ github.workspace }}/coverage"
-          docker run --rm --gpus all \
-            -v "${{ github.workspace }}/coverage:/coverage" \
-            nvsubquadratic-ci:${{ github.sha }} \
-            python -m pytest nvsubquadratic/ tests/ -v --tb=short \
-              --cov-report=xml:/coverage/coverage.xml
-          # --cov and --cov-report=term already come from pyproject addopts; this
-          # only adds the machine-readable report Codecov needs.
+  gpu-pr:
+    name: Reviewed PR GPU suite
+    needs: prepare
+    if: needs.prepare.outputs.mode == 'pr'
+    runs-on: [self-hosted, gpu, colossus]
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Check out trusted CI action
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: controller
+          persist-credentials: false
+      - name: Check out verified PR merge commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.test_sha }}
+          path: source
+          persist-credentials: false
+      - uses: ./controller/.github/actions/gpu-suite
+        with:
+          source-path: source
+          image-tag: ${{ github.run_id }}-${{ github.run_attempt }}-pr
+          require-multiple-gpus: "true"
 
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v5
+  publish:
+    name: Publish reviewed PR GPU result
+    needs: [prepare, gpu-pr]
+    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.mode == 'pr'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
+    steps:
+      - name: Check out trusted check publisher
         if: always()
-        continue-on-error: true
+        uses: actions/checkout@v4
         with:
-          files: ${{ github.workspace }}/coverage/coverage.xml
-          # Coverage reporting must not fail an otherwise successful GPU run.
-          fail_ci_if_error: false
-          token: ${{ secrets.CODECOV_TOKEN }}
-
-      - name: Run distributed CP tests
-        run: |
-          # The CUDA base image's entrypoint prints a banner before the command's
-          # output, so keep only the last line — and refuse anything that isn't a
-          # number instead of silently skipping (this step used to skip on every run).
-          GPU_COUNT=$(docker run --rm --gpus all \
-            nvsubquadratic-ci:${{ github.sha }} \
-            python -c "import torch; print(torch.cuda.device_count())" | tail -n 1)
-          if ! [[ "$GPU_COUNT" =~ ^[0-9]+$ ]]; then
-            echo "::error::Could not read the GPU count from the CI image (got '$GPU_COUNT')"
-            exit 1
-          fi
-          if [ "$GPU_COUNT" -ge 2 ]; then
-            # --ipc=host: NCCL's intra-node transport needs more /dev/shm than
-            # Docker's 64 MB default.
-            docker run --rm --gpus all --ipc=host \
-              nvsubquadratic-ci:${{ github.sha }} \
-              torchrun --nproc_per_node=2 \
-                tests/modules/torchrun_sequence_mixer_cp_test.py \
-                --context_parallel_size=2 --dtype=float32
-          elif [ "${{ github.event_name }}" = "schedule" ]; then
-            echo "::error::Nightly GPU regression requires 2+ visible GPUs; found $GPU_COUNT"
-            exit 1
-          else
-            echo "::warning::Skipping distributed CP tests: $GPU_COUNT GPU(s) visible, need 2+"
-          fi
-
-      - name: Clean up old images
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Record workflow cancellation
+        id: cancellation
+        if: cancelled()
+        run: echo 'cancelled=true' >> "$GITHUB_OUTPUT"
+      - name: Publish result on the reviewed head commit
         if: always()
-        run: docker image prune -f --filter "until=24h"
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          TEST_SHA: ${{ needs.prepare.outputs.test_sha }}
+          CHECK_ID: ${{ needs.prepare.outputs.check_id }}
+          GPU_RESULT: ${{ needs.gpu-pr.result }}
+          WORKFLOW_CANCELLED: ${{ steps.cancellation.outputs.cancelled }}
+        with:
+          script: |
+            const { finish } = require('./.github/scripts/gpu-checks.cjs');
+            await finish({ github, context, core,
+              target: {
+                pr_number: process.env.PR_NUMBER, head_sha: process.env.HEAD_SHA,
+                base_sha: process.env.BASE_SHA, test_sha: process.env.TEST_SHA,
+                check_id: process.env.CHECK_ID,
+              },
+              gpuResult: process.env.GPU_RESULT,
+              workflowCancelled: process.env.WORKFLOW_CANCELLED === 'true',
+            });
