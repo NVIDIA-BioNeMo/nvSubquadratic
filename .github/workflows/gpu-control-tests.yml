@@ -1,0 +1,32 @@
+name: GPU control tests
+
+on:
+  pull_request:
+    paths:
+      - .github/scripts/gpu-checks*
+      - .github/actions/gpu-suite/**
+      - .github/workflows/gpu-tests.yml
+      - .github/workflows/gpu-control-tests.yml
+  push:
+    branches: [main]
+    paths:
+      - .github/scripts/gpu-checks*
+      - .github/actions/gpu-suite/**
+      - .github/workflows/gpu-tests.yml
+      - .github/workflows/gpu-control-tests.yml
+
+permissions:
+  contents: read
+
+jobs:
+  test-controller:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test .github/scripts/gpu-checks.test.cjs
