@@ -41,6 +41,8 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      # Only the hosted controller can acknowledge commands with reactions.
+      issues: write
       checks: write
     outputs:
       mode: ${{ steps.target.outputs.mode }}
@@ -61,8 +63,8 @@ jobs:
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         with:
           script: |
-            const { prepare } = require('./.github/scripts/gpu-checks.cjs');
-            await prepare({ github, context, core, triggeringActor: process.env.TRIGGERING_ACTOR });
+            const { handleRequest } = require('./.github/scripts/gpu-checks.cjs');
+            await handleRequest({ github, context, core, triggeringActor: process.env.TRIGGERING_ACTOR });
 
   gpu-main:
     name: Main GPU regression

@@ -71,6 +71,14 @@ requesting execution on the self-hosted runner.
    comment or posting an inline review comment does not start tests. Post a
    fresh command instead of rerunning another reviewer's comment event.
 
+   After hosted validation, `github-actions[bot]` reacts to the command with
+   **👍 accepted** or **👎 rejected**. A retry replaces only the bot's opposite
+   acknowledgment; human reactions remain untouched. The symbols acknowledge
+   the request, not the test result. Pass/fail remains in the required
+   `gpu-tests` check. Rejection details are in **Actions → GPU tests**. A policy
+   block before workflow execution cannot receive a reaction, and reaction API
+   failures are logged without changing authorization or test results.
+
 1. As a manual fallback, open **Actions → GPU tests → Run workflow**, select
    **main**, and enter the PR number and reviewed SHA. Both inputs are required
    for a PR run; leaving both empty runs the normal main regression.

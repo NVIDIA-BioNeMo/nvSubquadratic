@@ -15,6 +15,35 @@ function binding(context, number, head, merge) {
   return `gpu-pr:${context.runId}:${number}:${head}:${merge}`;
 }
 
+function isCommandComment(context) {
+  const { action, issue, comment } = context.payload;
+  return context.eventName === 'issue_comment' && action === 'created' &&
+    Boolean(issue?.pull_request) && /^\s*\/gpu-test(?:\s|$)/.test(String(comment?.body || ''));
+}
+
+async function reactToRequest({ github, context, core }, content) {
+  if (!isCommandComment(context)) return;
+  try {
+    const request = { ...repository(context), comment_id: context.payload.comment.id };
+    const reactions = await github.paginate(github.rest.reactions.listForIssueComment, {
+      ...request, per_page: 100,
+    });
+    // Change only our acceptance/rejection indicator. Human reactions and
+    // other bot reactions belong to their authors and must remain untouched.
+    const own = reactions.filter(reaction => reaction.user?.type === 'Bot' &&
+      reaction.user.login === 'github-actions[bot]' && ['+1', '-1'].includes(reaction.content));
+    for (const reaction of own.filter(reaction => reaction.content !== content)) {
+      await github.rest.reactions.deleteForIssueComment({ ...request, reaction_id: reaction.id });
+    }
+    if (!own.some(reaction => reaction.content === content)) {
+      await github.rest.reactions.createForIssueComment({ ...request, content });
+    }
+  } catch (error) {
+    // Notification availability must not alter authorization or test results.
+    core.warning(`Could not update the command reaction (HTTP ${error.status || 'unknown'}). See the workflow logs/check for the authoritative result.`);
+  }
+}
+
 function validatePull(pull, context, number, expectedSha) {
   const fullName = `${context.repo.owner}/${context.repo.repo}`.toLowerCase();
   if (pull.number !== number || pull.state !== 'open') {
@@ -29,10 +58,9 @@ function validatePull(pull, context, number, expectedSha) {
 }
 
 async function commentInputs({ github, context, triggeringActor }) {
-  const { action, issue, comment } = context.payload;
-  if (action !== 'created' || !issue?.pull_request) return null;
+  const { issue, comment } = context.payload;
+  if (!isCommandComment(context)) return null;
   const body = String(comment?.body || '');
-  if (!/^\s*\/gpu-test(?:\s|$)/.test(body)) return null;
   const match = body.trim().match(/^\/gpu-test[ \t]+([0-9a-fA-F]{40})$/);
   if (!match) throw new Error('Usage: /gpu-test FULL_REVIEWED_HEAD_SHA (40 hex characters, on its own line).');
   if (comment.user?.type !== 'User' || comment.user.login !== context.actor ||
@@ -67,14 +95,14 @@ async function prepare({ github, context, core, triggeringActor,
     await commentInputs({ github, context, triggeringActor }) : context.payload.inputs || {};
   if (inputs === null) {
     core.setOutput('mode', 'ignored');
-    return;
+    return { mode: 'ignored' };
   }
   const numberText = String(inputs.pr_number || '').trim();
   const expectedSha = String(inputs.expected_sha || '').trim().toLowerCase();
   if (!numberText && !expectedSha) {
     core.setOutput('mode', 'main');
     core.setOutput('test_sha', context.sha);
-    return;
+    return { mode: 'main' };
   }
   if (!['workflow_dispatch', 'issue_comment'].includes(context.eventName) || !/^[1-9][0-9]*$/.test(numberText) ||
       !Number.isSafeInteger(Number(numberText)) || !SHA.test(expectedSha)) {
@@ -113,10 +141,24 @@ async function prepare({ github, context, core, triggeringActor,
       summary: `PR #${number}; reviewed head ${expectedSha}; base ${baseSha}; tested merge ${mergeSha}. GPU execution may still be queued.`,
     },
   });
-  for (const [name, value] of Object.entries({
+  const target = {
     mode: 'pr', pr_number: number, head_sha: expectedSha,
     base_sha: baseSha, test_sha: mergeSha, check_id: check.id,
-  })) core.setOutput(name, value);
+  };
+  for (const [name, value] of Object.entries(target)) core.setOutput(name, value);
+  return target;
+}
+
+async function handleRequest(args) {
+  let target;
+  try {
+    target = await prepare(args);
+  } catch (error) {
+    await reactToRequest(args, '-1');
+    throw error;
+  }
+  if (target.mode === 'pr') await reactToRequest(args, '+1');
+  return target;
 }
 
 async function finish({ github, context, core, target, gpuResult, workflowCancelled = false }) {
@@ -159,4 +201,4 @@ async function finish({ github, context, core, target, gpuResult, workflowCancel
   if (conclusion !== 'success') core.setFailed(summary);
 }
 
-module.exports = { prepare, finish };
+module.exports = { prepare, handleRequest, finish };

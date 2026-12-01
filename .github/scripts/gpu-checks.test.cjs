@@ -1,7 +1,7 @@
 // Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { prepare, finish } = require('./gpu-checks.cjs');
+const { prepare, handleRequest, finish } = require('./gpu-checks.cjs');
 
 const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
@@ -25,6 +25,7 @@ function fixture() {
     merge: { sha: MERGE, parents: [{ sha: BASE }, { sha: HEAD }] },
     creates: [], updates: [], failures: [], outputs: {}, calls: 0,
     permission: 'write',
+    reactions: [], reactionsCreated: [], reactionsDeleted: [], warnings: [],
   };
   state.check = {
     id: 7, name: 'gpu-tests', head_sha: HEAD, app: { id: 15368 },
@@ -45,15 +46,41 @@ function fixture() {
       if (state.commentError) throw new Error('Comment unavailable');
       return { data: state.comment };
     } },
+    reactions: {
+      listForIssueComment: async request => {
+        assert.equal(request.comment_id, 100);
+        if (state.reactionError === 'list') throw Object.assign(new Error('Unavailable'), { status: 503 });
+        return { data: state.reactions };
+      },
+      createForIssueComment: async request => {
+        if (state.reactionError === 'create') throw new Error('Unavailable');
+        state.reactionsCreated.push(request);
+        state.reactions.push({ id: 1000 + state.reactionsCreated.length, content: request.content,
+          user: { type: 'Bot', login: 'github-actions[bot]' } });
+        return { data: state.reactions.at(-1) };
+      },
+      deleteForIssueComment: async request => {
+        if (state.reactionError === 'delete') throw new Error('Unavailable');
+        state.reactionsDeleted.push(request.reaction_id);
+        state.reactions = state.reactions.filter(reaction => reaction.id !== request.reaction_id);
+        return {};
+      },
+    },
     checks: {
       create: async request => { state.creates.push(request); return { data: state.check }; },
       get: async request => { assert.equal(request.check_run_id, 7); return { data: state.check }; },
       update: async request => { state.updates.push(request); return { data: request }; },
     },
   } };
+  github.paginate = async (method, request) => {
+    assert.equal(method, github.rest.reactions.listForIssueComment);
+    assert.equal(request.per_page, 100);
+    return (await method(request)).data;
+  };
   const core = {
     setOutput: (name, value) => { state.outputs[name] = String(value); },
     setFailed: message => { state.failures.push(message); },
+    warning: message => { state.warnings.push(message); },
   };
   return {
     github, context, core, state, sleep: async () => {}, triggeringActor: context.actor,
@@ -71,6 +98,116 @@ function commentFixture(body = `/gpu-test ${HEAD}`) {
   };
   f.state.comment = structuredClone(f.context.payload.comment);
   return f;
+}
+
+test('acknowledges an accepted command on its original comment after validation', async () => {
+  const f = commentFixture();
+  const target = await handleRequest(f);
+  assert.equal(target.head_sha, HEAD);
+  assert.equal(f.state.creates.length, 1);
+  assert.deepEqual(f.state.reactionsCreated.map(r => [r.comment_id, r.content]), [[100, '+1']]);
+});
+
+for (const [name, change, message] of [
+  ['malformed command', f => { f.context.payload.comment.body = '/gpu-test abc123'; }, /Usage:/],
+  ['stale SHA', f => { f.state.pull.head.sha = OTHER; }, /head changed/],
+  ['revoked write access', f => { f.state.permission = 'read'; }, /write access/],
+]) {
+  test(`rejects and negatively acknowledges ${name} without scheduling GPU work`, async () => {
+    const f = commentFixture();
+    change(f);
+    await assert.rejects(handleRequest(f), message);
+    assert.equal(f.state.creates.length, 0);
+    assert.equal(f.state.outputs.mode, undefined);
+    assert.deepEqual(f.state.reactionsCreated.map(r => r.content), ['-1']);
+  });
+}
+
+for (const body of ['Looks good', `> /gpu-test ${HEAD}`]) {
+  test(`does not react to ordinary discussion: ${body}`, async () => {
+    const f = commentFixture(body);
+    await handleRequest(f);
+    assert.equal(f.state.reactionsCreated.length, 0);
+  });
+}
+
+test('manual PR dispatch has no comment reaction', async () => {
+  const f = fixture();
+  await handleRequest(f);
+  assert.equal(f.state.outputs.mode, 'pr');
+  assert.equal(f.state.reactionsCreated.length, 0);
+});
+
+test('an issue command has no comment reaction or GPU work', async () => {
+  const f = commentFixture();
+  delete f.context.payload.issue.pull_request;
+  await handleRequest(f);
+  assert.equal(f.state.outputs.mode, 'ignored');
+  assert.equal(f.state.reactionsCreated.length, 0);
+});
+
+test('replaces only the Actions bot opposite status and preserves all human/other-bot reactions', async () => {
+  const f = commentFixture();
+  f.state.reactions = [
+    { id: 1, content: '-1', user: { type: 'Bot', login: 'github-actions[bot]' } },
+    { id: 2, content: '-1', user: { type: 'User', login: 'reviewer' } },
+    { id: 3, content: '+1', user: { type: 'User', login: 'reviewer' } },
+    { id: 4, content: '-1', user: { type: 'Bot', login: 'other[bot]' } },
+    { id: 5, content: 'heart', user: { type: 'Bot', login: 'github-actions[bot]' } },
+  ];
+  await handleRequest(f);
+  assert.deepEqual(f.state.reactionsDeleted, [1]);
+  assert.deepEqual(f.state.reactionsCreated.map(r => r.content), ['+1']);
+  assert.ok([2, 3, 4, 5].every(id => f.state.reactions.some(r => r.id === id)));
+});
+
+test('repeated acceptance does not add duplicate reactions', async () => {
+  const f = commentFixture();
+  await handleRequest(f);
+  await handleRequest(f);
+  assert.equal(f.state.reactionsCreated.length, 1);
+  assert.equal(f.state.reactionsDeleted.length, 0);
+});
+
+test('a rejected rerun replaces a previous bot acceptance', async () => {
+  const f = commentFixture();
+  await handleRequest(f);
+  f.state.pull.head.sha = OTHER;
+  await assert.rejects(handleRequest(f), /head changed/);
+  assert.deepEqual(f.state.reactionsDeleted, [1001]);
+  assert.deepEqual(f.state.reactions.map(r => r.content), ['-1']);
+});
+
+for (const stage of ['list', 'create', 'delete']) {
+  test(`reaction ${stage} failure does not change an accepted request`, async () => {
+    const f = commentFixture();
+    f.state.reactions = [{ id: 1, content: '-1', user: { type: 'Bot', login: 'github-actions[bot]' } }];
+    f.state.reactionError = stage;
+    const target = await handleRequest(f);
+    assert.equal(target.mode, 'pr');
+    assert.equal(f.state.outputs.head_sha, HEAD);
+    assert.equal(f.state.warnings.length, 1);
+    assert.equal(f.state.failures.length, 0);
+  });
+}
+
+test('reaction delivery failure cannot hide a rejected command', async () => {
+  const f = commentFixture('/gpu-test abc123');
+  f.state.reactionError = 'list';
+  await assert.rejects(handleRequest(f), /Usage:/);
+  assert.equal(f.state.warnings.length, 1);
+  assert.equal(f.state.creates.length, 0);
+  assert.equal(f.state.outputs.mode, undefined);
+});
+
+for (const gpuResult of ['success', 'failure']) {
+  test(`GPU ${gpuResult} is reported only through the check, without changing request reactions`, async () => {
+    const f = fixture();
+    await finish({ ...f, gpuResult });
+    assert.equal(f.state.updates[0].conclusion, gpuResult);
+    assert.deepEqual(f.state.reactionsCreated, []);
+    assert.deepEqual(f.state.reactionsDeleted, []);
+  });
 }
 
 test('a maintainer comment authorizes exactly the reviewed SHA on its PR', async () => {
