@@ -50,6 +50,8 @@ For questions, feel free to open a discussion in the repository.
 
 ## Maintainer-requested GPU checks
 
+<!-- Temporary smoke-test PR for GPU comment authorization; close without merging. -->
+
 Public PR events do not start Colossus GPU jobs. A maintainer allowed by the
 repository's GPU execution policy must review the exact PR revision before
 requesting execution on the self-hosted runner.
