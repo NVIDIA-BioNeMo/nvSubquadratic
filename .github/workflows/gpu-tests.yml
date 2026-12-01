@@ -1,12 +1,10 @@
 name: GPU tests
 
-# `gpu-tests` is a *required* status check on `main` (repo ruleset). It runs on
-# every PR (no path filter) so the required status is always reported — a
-# path-filtered required check never reports on non-matching PRs and blocks
-# merge forever ("Expected — waiting for status to be reported").
+# Run the Colossus suite only for main: push, nightly, or manual dispatch.
+# PR code must not execute on this self-hosted runner. The repository's
+# required gpu-tests PR check is managed separately from this workflow.
 
 on:
-  pull_request:
   push:
     branches: [main]
   workflow_dispatch:
@@ -15,13 +13,11 @@ on:
   schedule:
     - cron: "23 9 * * *"
 
-# Cancel in-flight runs for the same PR/branch when a new commit is pushed
+# Preserve each main run when a newer commit is pushed
 concurrency:
   # Nightly runs must not replace pending push or manually dispatched runs.
   group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
-  # PRs only: every main commit gets a complete run, and the README badge
-  # (latest main result) never shows a cancelled run as failing.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -31,6 +27,8 @@ jobs:
   # GHCR registry cache means even a fresh runner skips the Apex compile (~30 min)
   # by pulling cached layers. Warm runs (code-only changes) are ~5 min.
   gpu-tests:
+    # Also restrict manual dispatches to main; they can otherwise select a branch.
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, gpu, colossus]
     timeout-minutes: 120
     permissions:
@@ -39,73 +37,11 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-        with:
-          # Needed to diff against the PR base for the scope check below.
-          fetch-depth: 0
-
-      # The job itself must ALWAYS run so the required status is reported (see
-      # the note at the top of this file). What it may skip is the expensive
-      # part: a ~36-minute image build + GPU suite is wasted on a PR that only
-      # touches docs or config.
-      #
-      # Fail-safe by construction: the suite is skipped ONLY when every changed
-      # file matches a known-inert pattern. Anything unrecognised runs the full
-      # job, so a new source directory can never be silently skipped.
-      - name: Decide whether the GPU suite is needed
-        id: scope
-        run: |
-          set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "Not a pull_request (${{ github.event_name }}) - running in full."
-            echo "needed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          BASE='${{ github.event.pull_request.base.sha }}'
-          CHANGED="$(git diff --name-only "$BASE"...HEAD)"
-          if [ -z "$CHANGED" ]; then
-            echo "No changed files detected - running in full (fail-safe)."
-            echo "needed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "Changed files:"; echo "$CHANGED" | sed 's/^/  /'
-          # Inert: documentation, repo/review config, and the GPU runner
-          # heartbeat/watchdog workflows (main-only, never run the suite) — none
-          # can affect the image or the tests. Uses shell `case` globs rather than a regex:
-          # portable, and no dependency on which grep implementation the runner
-          # happens to provide.
-          #
-          # Deliberately NOT inert - each can change what the suite does:
-          #   this workflow, Dockerfile, pyproject.toml, requirements*.txt,
-          #   and every source/test path.
-          NEEDED=false
-          OLD_IFS=$IFS
-          IFS=$'\n'   # split on newlines only, so paths with spaces survive
-          for f in $CHANGED; do
-            case "$f" in
-              docs/*|*.md|.coderabbit.yaml|.gitignore|.github/CODEOWNERS|LICENSE|THIRD_PARTY_NOTICES.txt|.github/workflows/gpu-runner-heartbeat.yml|.github/workflows/gpu-runner-watchdog.yml)
-                ;;
-              *)
-                echo "Source-affecting change: $f"
-                NEEDED=true
-                break
-                ;;
-            esac
-          done
-          IFS=$OLD_IFS
-          if [ "$NEEDED" = true ]; then
-            echo "Running the GPU suite."
-            echo "needed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "All changes are documentation/config - skipping the GPU suite."
-            echo "needed=false" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Set up Docker Buildx
-        if: steps.scope.outputs.needed == 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
-        if: steps.scope.outputs.needed == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -113,14 +49,12 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Configure build cache
-        if: steps.scope.outputs.needed == 'true'
         uses: int128/docker-build-cache-config-action@v1
         id: cache
         with:
           image: ghcr.io/nvidia-bionemo/nvsubquadratic/ci-cache
 
       - name: Build image
-        if: steps.scope.outputs.needed == 'true'
         uses: docker/build-push-action@v5
         with:
           context: .
@@ -136,7 +70,6 @@ jobs:
           cache-to: ${{ steps.cache.outputs.cache-to }}
 
       - name: Run pytest
-        if: steps.scope.outputs.needed == 'true'
         run: |
           # pytest runs inside the container, so coverage has to be written to a
           # bind mount or it disappears with --rm. The image runs as USER ubuntu
@@ -157,14 +90,11 @@ jobs:
         continue-on-error: true
         with:
           files: ${{ github.workspace }}/coverage/coverage.xml
-          # Never let a Codecov outage or a missing token fail the job this
-          # workflow exists for. gpu-tests is a required status check and takes
-          # ~36 minutes; coverage reporting is not worth blocking a merge over.
+          # Coverage reporting must not fail an otherwise successful GPU run.
           fail_ci_if_error: false
           token: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Run distributed CP tests
-        if: steps.scope.outputs.needed == 'true'
         run: |
           # The CUDA base image's entrypoint prints a banner before the command's
           # output, so keep only the last line — and refuse anything that isn't a
