@@ -4,6 +4,8 @@ name: GPU tests
 # PR request must name the exact reviewed head; validation and check publishing
 # run on hosted machines using only control code from the workflow revision.
 on:
+  issue_comment:
+    types: [created]
   push:
     branches: [main]
   workflow_dispatch:
@@ -20,7 +22,9 @@ on:
     - cron: "23 9 * * *"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.pr_number || (github.event_name == 'schedule' && 'nightly' || github.ref) }}
+  # Give each comment its own group so ordinary comments cannot replace a
+  # pending GPU request for the same PR before its authorization job starts.
+  group: ${{ github.workflow }}-${{ github.event_name == 'issue_comment' && format('comment-{0}', github.event.comment.id) || inputs.pr_number || (github.event_name == 'schedule' && 'nightly' || github.ref) }}
   cancel-in-progress: false
 
 permissions:
@@ -28,7 +32,10 @@ permissions:
 
 jobs:
   prepare:
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'issue_comment' ||
+       (github.event.issue.pull_request && contains(github.event.comment.body, '/gpu-test')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -50,10 +57,12 @@ jobs:
       - name: Validate reviewed revision and start its check
         id: target
         uses: actions/github-script@v7
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         with:
           script: |
             const { prepare } = require('./.github/scripts/gpu-checks.cjs');
-            await prepare({ github, context, core });
+            await prepare({ github, context, core, triggeringActor: process.env.TRIGGERING_ACTOR });
 
   gpu-main:
     name: Main GPU regression

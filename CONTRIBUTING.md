@@ -57,10 +57,23 @@ requesting execution on the self-hosted runner.
 1. Update the PR against `main` if required by the branch ruleset, and review its
    code, Dockerfile, dependency changes, and tests for execution on Colossus.
 
-1. Record the full 40-character PR head SHA that you reviewed. In GitHub, open
-   **Actions → GPU tests → Run workflow**, select **main**, and enter the PR
-   number and that SHA. Both inputs are required for a PR run; leaving both
-   empty runs the normal main regression.
+1. Record the full 40-character PR head SHA that you reviewed. Post a **new
+   top-level PR comment** containing only the following command, replacing the
+   placeholder with that exact SHA:
+
+   ```text
+   /gpu-test FULL_REVIEWED_HEAD_SHA
+   ```
+
+   The commenter must be a human on the execution policy's allowlist and still
+   have repository write access. The hosted controller re-fetches the comment
+   and rejects it if it was edited or deleted while queued. Editing an old
+   comment or posting an inline review comment does not start tests. Post a
+   fresh command instead of rerunning another reviewer's comment event.
+
+1. As a manual fallback, open **Actions → GPU tests → Run workflow**, select
+   **main**, and enter the PR number and reviewed SHA. Both inputs are required
+   for a PR run; leaving both empty runs the normal main regression.
 
 1. Alternatively, use the CLI with the actual PR number and reviewed SHA:
 
@@ -85,7 +98,11 @@ cannot silently skip.
 
 The controller and GPU action are loaded from the workflow's trusted revision
 on `main`, separately from the PR source checkout. This workflow must first be
-merged into `main` before the new dispatch inputs and controller can be used.
+merged into `main` before comment commands, the new dispatch inputs, and the
+controller can be used. Its active execution policy must allow `issue_comment`
+as well as `workflow_dispatch`, `push`, and `schedule`; retain the designated
+maintainer actor allowlist. Regular comments and commands on issues do not
+schedule GPU work.
 The existing required check remains enforced, so the initial rollout needs an
 explicit maintainer-approved bootstrap; this PR does not bypass the ruleset.
 

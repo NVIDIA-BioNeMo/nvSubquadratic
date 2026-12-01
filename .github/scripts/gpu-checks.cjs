@@ -28,12 +28,47 @@ function validatePull(pull, context, number, expectedSha) {
   }
 }
 
-async function prepare({ github, context, core, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
-  if (context.ref !== 'refs/heads/main' ||
-      !['push', 'schedule', 'workflow_dispatch'].includes(context.eventName)) {
-    throw new Error('GPU control must run from main via push, schedule, or manual dispatch.');
+async function commentInputs({ github, context, triggeringActor }) {
+  const { action, issue, comment } = context.payload;
+  if (action !== 'created' || !issue?.pull_request) return null;
+  const body = String(comment?.body || '');
+  if (!/^\s*\/gpu-test(?:\s|$)/.test(body)) return null;
+  const match = body.trim().match(/^\/gpu-test[ \t]+([0-9a-fA-F]{40})$/);
+  if (!match) throw new Error('Usage: /gpu-test FULL_REVIEWED_HEAD_SHA (40 hex characters, on its own line).');
+  if (comment.user?.type !== 'User' || comment.user.login !== context.actor ||
+      triggeringActor !== context.actor) {
+    throw new Error('A human maintainer must post a fresh command; do not rerun another reviewer\'s comment.');
   }
-  const inputs = context.payload.inputs || {};
+  // The platform execution policy enforces the designated user allowlist.
+  // Re-check current write access rather than trusting author_association.
+  const repo = repository(context);
+  const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
+    ...repo, username: comment.user.login,
+  });
+  if (!['admin', 'maintain', 'write'].includes(access.permission)) {
+    throw new Error('The comment author must currently have repository write access.');
+  }
+  const { data: current } = await github.rest.issues.getComment({
+    ...repo, comment_id: comment.id,
+  });
+  if (current.body !== body || current.user.id !== comment.user.id || current.user.type !== 'User') {
+    throw new Error('The authorization comment changed; post a fresh command after review.');
+  }
+  return { pr_number: String(issue.number), expected_sha: match[1] };
+}
+
+async function prepare({ github, context, core, triggeringActor,
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+  if (context.ref !== 'refs/heads/main' ||
+      !['push', 'schedule', 'workflow_dispatch', 'issue_comment'].includes(context.eventName)) {
+    throw new Error('GPU control must run from main via an allowed push, schedule, dispatch, or comment event.');
+  }
+  const inputs = context.eventName === 'issue_comment' ?
+    await commentInputs({ github, context, triggeringActor }) : context.payload.inputs || {};
+  if (inputs === null) {
+    core.setOutput('mode', 'ignored');
+    return;
+  }
   const numberText = String(inputs.pr_number || '').trim();
   const expectedSha = String(inputs.expected_sha || '').trim().toLowerCase();
   if (!numberText && !expectedSha) {
@@ -41,7 +76,7 @@ async function prepare({ github, context, core, sleep = ms => new Promise(resolv
     core.setOutput('test_sha', context.sha);
     return;
   }
-  if (context.eventName !== 'workflow_dispatch' || !/^[1-9][0-9]*$/.test(numberText) ||
+  if (!['workflow_dispatch', 'issue_comment'].includes(context.eventName) || !/^[1-9][0-9]*$/.test(numberText) ||
       !Number.isSafeInteger(Number(numberText)) || !SHA.test(expectedSha)) {
     throw new Error('Manual PR tests require a positive PR number and its full reviewed 40-character SHA.');
   }

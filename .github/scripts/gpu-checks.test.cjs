@@ -13,6 +13,7 @@ function fixture() {
     repo: { owner: 'NVIDIA-BioNeMo', repo: 'nvSubquadratic' },
     ref: 'refs/heads/main', eventName: 'workflow_dispatch', sha: BASE,
     serverUrl: 'https://github.com', runId: 42,
+    actor: 'farhadrgh',
     payload: { inputs: { pr_number: '156', expected_sha: HEAD } },
   };
   const state = {
@@ -23,6 +24,7 @@ function fixture() {
     },
     merge: { sha: MERGE, parents: [{ sha: BASE }, { sha: HEAD }] },
     creates: [], updates: [], failures: [], outputs: {}, calls: 0,
+    permission: 'write',
   };
   state.check = {
     id: 7, name: 'gpu-tests', head_sha: HEAD, app: { id: 15368 },
@@ -34,9 +36,14 @@ function fixture() {
       if (state.getPull) return { data: await state.getPull() };
       return { data: state.pull };
     } },
-    repos: { getCommit: async request => {
+    repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission: state.permission } }),
+      getCommit: async request => {
       assert.equal(request.ref, MERGE);
       return { data: state.merge };
+    } },
+    issues: { getComment: async () => {
+      if (state.commentError) throw new Error('Comment unavailable');
+      return { data: state.comment };
     } },
     checks: {
       create: async request => { state.creates.push(request); return { data: state.check }; },
@@ -49,9 +56,89 @@ function fixture() {
     setFailed: message => { state.failures.push(message); },
   };
   return {
-    github, context, core, state, sleep: async () => {},
+    github, context, core, state, sleep: async () => {}, triggeringActor: context.actor,
     target: { pr_number: '156', head_sha: HEAD, base_sha: BASE, test_sha: MERGE, check_id: '7' },
   };
+}
+
+function commentFixture(body = `/gpu-test ${HEAD}`) {
+  const f = fixture();
+  f.context.eventName = 'issue_comment';
+  f.context.payload = {
+    action: 'created',
+    issue: { number: 156, pull_request: { url: 'https://api.github.com/repos/NVIDIA-BioNeMo/nvSubquadratic/pulls/156' } },
+    comment: { id: 100, body, user: { id: 13050245, login: 'farhadrgh', type: 'User' } },
+  };
+  f.state.comment = structuredClone(f.context.payload.comment);
+  return f;
+}
+
+test('a maintainer comment authorizes exactly the reviewed SHA on its PR', async () => {
+  const f = commentFixture();
+  await prepare(f);
+  assert.equal(f.state.outputs.mode, 'pr');
+  assert.equal(f.state.outputs.head_sha, HEAD);
+  assert.equal(f.state.outputs.pr_number, '156');
+  assert.equal(f.state.creates[0].head_sha, HEAD);
+});
+
+test('accepts surrounding whitespace and uppercase SHA without interpreting shell text', async () => {
+  const f = commentFixture(`  /gpu-test\t${HEAD.toUpperCase()}\n`);
+  await prepare(f);
+  assert.equal(f.state.outputs.head_sha, HEAD);
+});
+
+for (const body of ['', 'Looks good', `> /gpu-test ${HEAD}`, `/gpu-tests ${HEAD}`,
+  `\x60\x60\x60\n/gpu-test ${HEAD}\n\x60\x60\x60`]) {
+  test(`ignores a non-command comment: ${JSON.stringify(body)}`, async () => {
+    const f = commentFixture(body);
+    await prepare(f);
+    assert.deepEqual(f.state.outputs, { mode: 'ignored' });
+    assert.equal(f.state.creates.length, 0);
+  });
+}
+
+for (const body of ['/gpu-test', '/gpu-test abc123', `/gpu-test ${HEAD} extra`,
+  `/gpu-test ${HEAD}\nmore text`, `/gpu-test ${HEAD}; echo bad`,
+  `/gpu-test ${HEAD}\n/gpu-test ${HEAD}`]) {
+  test(`rejects malformed authorization: ${JSON.stringify(body)}`, async () => {
+    const f = commentFixture(body);
+    await assert.rejects(prepare(f), /Usage:/);
+    assert.equal(f.state.creates.length, 0);
+  });
+}
+
+for (const [name, change] of Object.entries({
+  'a regular issue': f => { delete f.context.payload.issue.pull_request; },
+  'an edited comment event': f => { f.context.payload.action = 'edited'; },
+})) {
+  test(`does not schedule GPU or main regression from ${name}`, async () => {
+    const f = commentFixture();
+    change(f);
+    await prepare(f);
+    assert.deepEqual(f.state.outputs, { mode: 'ignored' });
+    assert.equal(f.state.creates.length, 0);
+  });
+}
+
+for (const [name, change] of Object.entries({
+  'a bot comment': f => { f.context.payload.comment.user.type = 'Bot'; },
+  'a mismatched event actor': f => { f.context.actor = 'someone-else'; },
+  'a rerun by another reviewer': f => { f.triggeringActor = 'someone-else'; },
+  'read-only access': f => { f.state.permission = 'read'; },
+  'revoked access': f => { f.state.permission = 'none'; },
+  'a comment edited while queued': f => { f.state.comment.body = `/gpu-test ${OTHER}`; },
+  'a changed comment author': f => { f.state.comment.user.id = 123; },
+  'a deleted or unavailable comment': f => { f.state.commentError = true; },
+  'a stale reviewed SHA': f => { f.state.pull.head.sha = OTHER; },
+})) {
+  test(`rejects comment authorization with ${name}`, async () => {
+    const f = commentFixture();
+    change(f);
+    await assert.rejects(prepare(f));
+    assert.equal(f.state.creates.length, 0);
+    assert.equal(f.state.outputs.mode, undefined);
+  });
 }
 
 test('a reviewed fork PR tests its verified merge and publishes on its head SHA', async () => {

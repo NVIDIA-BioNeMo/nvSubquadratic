@@ -46,6 +46,27 @@ A CodeRabbit review does **not** satisfy the branch ruleset: `main` requires one
 approving review from a codeowner, and nobody can bypass it. Note also that
 unresolved review threads block merge, so resolve or reply to each one.
 
+### GPU test authorization (reviewers)
+
+An authorized GPU maintainer must review the exact PR head before requesting
+Colossus tests. Post a **new top-level PR comment** containing only:
+
+```text
+/gpu-test FULL_REVIEWED_HEAD_SHA
+```
+
+Replace the placeholder with the full 40-character head SHA you reviewed
+(available from the PR's Commits tab or `gh pr view --json headRefOid`). The
+commenter must be on the GPU execution policy's allowlist and have repository
+write access. Editing an old comment does not start tests.
+
+- [ ] Reviewed the latest head, including build/dependency/test changes, for GPU execution.
+- [ ] Posted `/gpu-test` with that exact head SHA after review.
+- [ ] Required `gpu-tests` passed for the latest PR head.
+
+Request a new run after changes to the PR head or base. Manual **Actions → GPU
+tests → Run workflow** remains available; see [maintainer GPU instructions](../CONTRIBUTING.md#maintainer-requested-gpu-checks).
+
 Other useful CodeRabbit commands, as a PR comment:
 
 | Command                          | Effect                                   |
