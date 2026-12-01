@@ -61,13 +61,13 @@ commenter must be on the GPU execution policy's allowlist and have repository
 write access. Editing an old comment does not start tests.
 
 The bot reacts to that comment with **👍 accepted** or **👎 rejected** after
-validation. These acknowledge the request only; pass/fail appears in the
-required `gpu-tests` check. For rejection details or a missing reaction, check
+validation. The `gpu-tests-reviewed` status shows pass/fail and links to the GPU
+run. For rejection details or a missing reaction, check
 **Actions → GPU tests**.
 
 - [ ] Reviewed the latest head, including build/dependency/test changes, for GPU execution.
 - [ ] Posted `/gpu-test` with that exact head SHA after review.
-- [ ] Required `gpu-tests` passed for the latest PR head.
+- [ ] `gpu-tests-reviewed` passed for the latest PR head.
 
 Request a new run after changes to the PR head or base. Manual **Actions → GPU
 tests → Run workflow** remains available; see [maintainer GPU instructions](../CONTRIBUTING.md#maintainer-requested-gpu-checks).
